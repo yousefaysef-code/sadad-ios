@@ -1,0 +1,108 @@
+name: Build SADAD iOS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find project
+        shell: bash
+        run: |
+          find_project() { find . -name 'SADAD.xcodeproj' -type d -not -path '*/__MACOSX/*' | awk 'NR==1'; }
+          PROJECT=$(find_project)
+          # لو رفعت الملف المضغوط نفسه على الريبو، فكه
+          if [ -z "$PROJECT" ] && [ -f SADAD-iOS.zip ]; then
+            unzip -q SADAD-iOS.zip
+            PROJECT=$(find_project)
+          fi
+          if [ -z "$PROJECT" ]; then
+            echo "error: SADAD.xcodeproj not found in the repository" | tee build.log
+            exit 1
+          fi
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+
+      - name: Build (unsigned)
+        shell: bash
+        run: |
+          xcodebuild -version | tee build.log
+          xcodebuild \
+            -project "$PROJECT" \
+            -target SADAD \
+            -configuration Release \
+            -sdk iphoneos \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            clean build 2>&1 | tee -a build.log
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          mkdir -p ipa/Payload
+          cp -R build/Release-iphoneos/SADAD.app ipa/Payload/
+          cd ipa
+          zip -qry ../SADAD-unsigned.ipa Payload
+
+      - name: Write summary
+        if: always()
+        shell: bash
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          touch build.log
+          grep -E '(^|: )(fatal )?error: |^ld: |^Undefined symbols' build.log | awk '!seen[$0]++' > errors.txt || true
+          COUNT=$(wc -l < errors.txt | tr -d ' ')
+          {
+            if [ "$STATUS" = "success" ]; then
+              echo "## ✅ البناء نجح"
+              echo "عدد التحذيرات: $(grep -c ': warning: ' build.log || true)"
+            else
+              echo "## ❌ البناء فشل"
+              if [ "$COUNT" -gt 0 ]; then
+                echo "### الأخطاء ($COUNT)"
+                echo '```text'
+                awk -v root="$GITHUB_WORKSPACE/" '{ sub(root, ""); if (NR <= 50) print }' errors.txt
+                echo '```'
+              else
+                echo "مفيش سطر error واضح، دي آخر 40 سطر من السجل:"
+                echo '```text'
+                tail -n 40 build.log
+                echo '```'
+              fi
+              if grep -q 'The following build commands failed' build.log; then
+                echo "### الأوامر اللي فشلت"
+                echo '```text'
+                sed -n '/The following build commands failed/,$p' build.log | awk 'NR <= 20'
+                echo '```'
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SADAD-unsigned-ipa
+          path: SADAD-unsigned.ipa
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
